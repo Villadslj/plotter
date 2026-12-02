@@ -327,6 +327,33 @@ def test_postprocess_highlights_lost_rays():
     assert rd.postprocess(image, None, None, None, cam, 3) is image
 
 
+def test_raw_results_are_post_processed_later():
+    cam = top_camera()
+    request = rd.RenderRequest(8, 6, cam, 'cell', {}, postprocess=False)
+    image = np.full((6, 8, 3), 120, dtype=np.uint8)
+    depth = np.full((6, 8), 10.0)
+    depth[:, 4:] = 20.0
+    depth[0, 0] = np.inf
+    ids = np.where(depth > 15.0, 2, 1).astype(np.int32)
+    ids[3, 3] = rd.LOST_RAY_ID
+
+    stats = rd.depth_stats(depth)
+    assert stats.far == 41.0
+    assert (stats.lo, stats.hi) == (10.0, 20.0)
+    assert rd.depth_stats(np.full((2, 2), np.inf)).lo is None
+    assert rd.depth_stats(np.full((2, 2), 5.0)).lo is None
+
+    result = rd.RenderResult(image=image, depth=depth, ids=ids, camera=cam,
+                             width=8, height=6, color_by='cell',
+                             capability=rd.CAPABILITY_EXTENDED,
+                             postprocessed=False, request=request,
+                             depth_stats=stats)
+    assert rd.finish_postprocess(result) is result
+    assert result.postprocessed and result.request is None
+    np.testing.assert_array_equal(result.image, rd.postprocess(
+        image, depth, ids, None, cam, 8, **request.effects()))
+
+
 # Overlays and picking
 
 def test_point_visibility_uses_depth_buffer():
