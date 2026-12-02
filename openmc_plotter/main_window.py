@@ -207,7 +207,8 @@ class MainWindow(QMainWindow):
                  screen_size=QtCore.QSize(),
                  model_path='.',
                  threads=None,
-                 resolution=None):
+                 resolution=None,
+                 no_gpu=False):
         super().__init__()
 
         self.screen = screen_size
@@ -216,6 +217,8 @@ class MainWindow(QMainWindow):
         self.model_path = Path(model_path)
         self.threads = threads
         self.default_res = resolution
+        # Whether the 3D view must not use the GPU
+        self.no_gpu = bool(no_gpu)
         self.model = None
         self.plot_manager = None
         self.materialPropsDialog = None
@@ -242,7 +245,8 @@ class MainWindow(QMainWindow):
         self.frame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         # The 2D plot and the ray-traced 3D view share the central area
-        self.viewport3d = Viewport3D(self.model, self)
+        self.viewport3d = Viewport3D(self.model, self,
+                                     gpu_allowed=not self.no_gpu)
         self.viewStack = QStackedWidget(self)
         self.viewStack.addWidget(self.frame)
         self.viewStack.addWidget(self.viewport3d)

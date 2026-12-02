@@ -25,6 +25,7 @@ from .particles import KIND_LABELS, ReplayRunner, default_openmc_executable
 from .render3d import (ORTHOGRAPHIC, PERSPECTIVE, VIEW_PRESET_LABELS,
                        VIEW_PRESET_ORDER, to_rgb)
 from .view3d import capability_message
+from .voxels import VOXEL_RESOLUTIONS, estimate_bytes, format_bytes
 
 _EXTENDED_TIP = 'Needs OpenMC with the extended ray tracer API'
 _SLIDER_STEPS = 1000
@@ -33,6 +34,9 @@ _PRESET_TEXT = {'+x': '+X', '-x': '-X', '+y': '+Y', '-y': '-Y', '+z': '+Z',
 _QUALITY_ITEMS = (('Fast (half resolution)', 'fast'),
                   ('Standard', 'standard'),
                   ('High (HiDPI)', 'high'))
+_GPU_ITEMS = (('Auto (hardware OpenGL)', 'auto'),
+              ('On (also software OpenGL)', 'on'),
+              ('Off', 'off'))
 _LIGHT_ITEMS = (('Headlight', 'headlight'), ('Fixed', 'fixed'))
 _EXECUTABLE_KEY = 'particles/openmcExecutable'
 
@@ -159,6 +163,7 @@ class View3DPanel(PlotterPanel):
         viewport.stateChanged.connect(self.update)
         viewport.resultChanged.connect(self._updateRenderInfo)
         viewport.busyChanged.connect(self._updateRenderInfo)
+        viewport.gpuStatusChanged.connect(self._updateGpuStatus)
 
         self._applyCapability()
         self.update()
@@ -455,9 +460,45 @@ class View3DPanel(PlotterPanel):
         self.renderInfoLabel = QLabel()
         self.renderInfoLabel.setWordWrap(True)
 
+        self.gpuModeBox = QComboBox()
+        for label, value in _GPU_ITEMS:
+            self.gpuModeBox.addItem(label, value)
+        self.gpuModeBox.setToolTip(
+            'Use the graphics card to render previews of an approximation of '
+            'the model made of voxels while the view changes, and to apply '
+            'edges and depth shading to the images of the ray tracer.\n'
+            'Auto only uses hardware-accelerated OpenGL 3.3, which is '
+            'usually faster than the ray tracer. On also uses software '
+            'OpenGL.')
+        self.gpuModeBox.currentIndexChanged.connect(self._onGpuMode)
+
+        self.gpuRefineCheck = QCheckBox('Exact image when idle')
+        self.gpuRefineCheck.setToolTip(
+            'Replace the GPU preview by the image of the ray tracer once the '
+            'view stops changing. Without it, the voxel approximation is '
+            'shown at full resolution.')
+        self.gpuRefineCheck.toggled.connect(self._onGpuRefine)
+
+        self.voxelResolutionBox = QComboBox()
+        for resolution in VOXEL_RESOLUTIONS:
+            self.voxelResolutionBox.addItem(str(resolution), resolution)
+        self.voxelResolutionBox.setToolTip(
+            'Number of voxels along the longest side of the model. Finer '
+            'voxels show smaller features but take longer to build and use '
+            'more memory.')
+        self.voxelResolutionBox.currentIndexChanged.connect(
+            self._onVoxelResolution)
+
+        self.gpuStatusLabel = QLabel()
+        self.gpuStatusLabel.setWordWrap(True)
+
         layout = _form_layout()
         layout.addRow('Quality:', self.qualityBox)
         layout.addRow('Preview time:', self.previewBox)
+        layout.addRow('GPU preview:', self.gpuModeBox)
+        layout.addRow('', self.gpuRefineCheck)
+        layout.addRow('Voxels:', self.voxelResolutionBox)
+        layout.addRow('GPU:', self.gpuStatusLabel)
         layout.addRow('Last image:', self.renderInfoLabel)
         self.performanceGroupBox = QGroupBox('Performance')
         self.performanceGroupBox.setLayout(layout)
@@ -522,6 +563,9 @@ class View3DPanel(PlotterPanel):
             self.cutFacesCheck.setChecked(bool(state.show_cut_faces))
             _select_data(self.qualityBox, state.quality)
             self.previewBox.setValue(int(round(state.interactive_ms)))
+            _select_data(self.gpuModeBox, state.gpu)
+            self.gpuRefineCheck.setChecked(bool(state.gpu_refine))
+            self._updateVoxelItems()
             self.tracksCheck.setChecked(bool(state.show_tracks))
             self.axesCheck.setChecked(bool(state.show_axes))
         finally:
@@ -529,6 +573,7 @@ class View3DPanel(PlotterPanel):
         self._updateCutWidgets()
         self._updateOverrides()
         self._updateRenderInfo()
+        self._updateGpuStatus()
 
     def _updateBackground(self):
         background = self.state.background
@@ -582,6 +627,33 @@ class View3DPanel(PlotterPanel):
         if viewport.manager.is_busy:
             lines.append('Rendering...')
         self.renderInfoLabel.setText('\n'.join(lines) if lines else 'None')
+
+    def _updateVoxelItems(self):
+        """Select the voxel resolution and show the memory it needs"""
+        state = self.state
+        box = self.voxelResolutionBox
+        resolution = int(state.voxel_resolution)
+        if box.findData(resolution) < 0:
+            values = sorted({int(box.itemData(i)) for i in range(box.count())}
+                            | {resolution})
+            box.clear()
+            for value in values:
+                box.addItem(str(value), value)
+        for i in range(box.count()):
+            value = int(box.itemData(i))
+            size = estimate_bytes(state.scene_lower_left,
+                                  state.scene_upper_right, value)
+            box.setItemText(i, '{} ({})'.format(value, format_bytes(size)))
+        _select_data(box, resolution)
+
+    def _updateGpuStatus(self):
+        viewport = self.viewport
+        allowed = viewport.gpu_allowed
+        enabled = allowed and self.state.gpu != 'off'
+        self.gpuModeBox.setEnabled(allowed)
+        self.gpuRefineCheck.setEnabled(enabled)
+        self.voxelResolutionBox.setEnabled(enabled)
+        self.gpuStatusLabel.setText(viewport.gpuStatus())
 
     # Cut planes
 
@@ -733,6 +805,24 @@ class View3DPanel(PlotterPanel):
         if self._updating:
             return
         self.state.interactive_ms = float(value)
+
+    def _onGpuMode(self, index):
+        mode = self.gpuModeBox.itemData(index)
+        if self._updating or not mode:
+            return
+        self.state.gpu = mode
+        self.viewport.gpuSettingsChanged()
+        self._updateGpuStatus()
+
+    def _onGpuRefine(self, checked):
+        self._setAndRender('gpu_refine', bool(checked))
+
+    def _onVoxelResolution(self, index):
+        resolution = self.voxelResolutionBox.itemData(index)
+        if self._updating or not resolution:
+            return
+        self.state.voxel_resolution = int(resolution)
+        self.viewport.gpuSettingsChanged()
 
     def _onOverlay(self, attribute, checked):
         if self._updating:

@@ -12,6 +12,8 @@ top of the rendered image.
 from __future__ import annotations
 
 import math
+import threading
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -21,14 +23,18 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (QApplication, QInputDialog, QMenu, QSizePolicy,
                                QToolTip, QWidget)
 
+from .gpu3d import GpuRenderer
 from .particles import BIRTH_COLOR, LOSS_COLOR
 from .plotmodel import OPENMC_LIB_LOCK, lib_generation
 from .render3d import (CAPABILITY_BASIC, CAPABILITY_NONE, LOST_RAY_ID,
                        ORTHOGRAPHIC, PERSPECTIVE, QUALITY_SCALES,
                        VIEW_PRESET_LABELS, VIEW_PRESET_ORDER, Renderer3D,
                        RenderRequest, box_from_2d_view, domain_kind,
-                       domain_styles, finite_bounding_box, pixel_footprint,
-                       point_visibility, to_rgb, track_overlay)
+                       domain_styles, finish_postprocess, finite_bounding_box,
+                       pixel_footprint, point_visibility, to_rgb,
+                       track_overlay)
+from .voxels import (VoxelizeCancelled, domain_tables, format_bytes,
+                     voxelize)
 
 # Smallest preview resolution relative to the final resolution
 MIN_DRAFT_SCALE = 1.0 / 16.0
@@ -38,6 +44,11 @@ SCALE_STEP = 1.0 / 32.0
 EDGE_MIN_SCALE = 0.35
 # Delay before an interactive preview is refined
 REFINE_DELAY_MS = 200
+# Smallest resolution of GPU previews relative to the final resolution
+MIN_GPU_SCALE = 0.125
+# With refinement, GPU previews are skipped if the ray tracer is estimated to
+# render the final image of a single change in this time
+GPU_SKIP_SECONDS = 0.1
 
 _DRAG_THRESHOLD = 4
 _HOVER_RADIUS = 8.0
@@ -80,6 +91,68 @@ class _RenderWorker(QObject):
             self.finished.emit(result)
 
 
+@dataclass
+class _VoxelJob:
+    """Voxel grid to be built by the :class:`_VoxelWorker`"""
+    build_id: int
+    key: tuple
+    resolution: int
+    # Box used for infinite components of the model's bounding box
+    fallback: tuple
+    cancel: threading.Event
+    # Module providing the geometry, openmc.lib if None
+    lib: object = None
+
+
+class _VoxelWorker(QObject):
+    """Builds voxel grids for the GPU preview in a background thread"""
+    progress = Signal(int, int, int)
+    finished = Signal(int, object)
+    failed = Signal(int, str)
+
+    def __init__(self, lock):
+        super().__init__()
+        self.lock = lock
+
+    @Slot(object)
+    def build(self, job):
+        if job.cancel.is_set():
+            return
+        last = [-1]
+
+        def progress(done, total):
+            percent = (100 * done) // max(1, total)
+            if percent != last[0]:
+                last[0] = percent
+                self.progress.emit(job.build_id, done, total)
+
+        try:
+            grid = self._build(job, progress)
+        except VoxelizeCancelled:
+            return
+        except Exception as exc:
+            self.failed.emit(job.build_id,
+                             '{}: {}'.format(type(exc).__name__, exc))
+        else:
+            self.finished.emit(job.build_id, grid)
+
+    def _build(self, job, progress):
+        lib = job.lib
+        if lib is None:
+            import openmc.lib as lib
+        ll, ur = job.fallback
+        get_box = getattr(lib, 'global_bounding_box', None)
+        if get_box is not None:
+            with self.lock:
+                if job.cancel.is_set():
+                    raise VoxelizeCancelled()
+                box = get_box()
+            ll, ur = finite_bounding_box(box[0], box[1], ll, ur)
+        return voxelize(ll, ur, job.resolution, lib=lib, lock=self.lock,
+                        progress=progress, cancelled=job.cancel.is_set,
+                        key=job.key)
+
+
 class Render3DManager(QObject):
     """Schedules renders of the 3D view with a dynamic resolution
 
@@ -87,6 +160,12 @@ class Render3DManager(QObject):
     rendered replace each other, so that only the latest view is rendered
     next. The time per ray of past renders is used to pick the resolution of
     previews.
+
+    If the ray tracer is too slow to follow changes of the view and
+    :attr:`gpu_ready` returns True, previews are rendered on the GPU instead
+    by :attr:`gpu_render`. Their resolution is picked from the time per pixel
+    of past GPU previews. With :attr:`gpu_refine`, the ray tracer renders the
+    final image once the view stops changing; otherwise the GPU does.
 
     Parameters
     ----------
@@ -101,6 +180,7 @@ class Render3DManager(QObject):
     """
     resultReady = Signal(object)
     renderFailed = Signal(str)
+    gpuFailed = Signal(str)
     busyChanged = Signal(bool)
     _requestRender = Signal(object)
 
@@ -114,6 +194,16 @@ class Render3DManager(QObject):
         self.target_seconds = 0.06
         # Number of rays of an image at scale 1
         self.base_rays = 1
+        # Number of pixels of an image at scale 1
+        self.base_pixels = 1
+
+        # GPU previews. gpu_render renders a request in the GUI thread and
+        # gpu_ready returns whether it can be used now; both are set by the
+        # viewport. With gpu_refine, the ray tracer replaces the preview once
+        # the view stops changing.
+        self.gpu_render = None
+        self.gpu_ready = None
+        self.gpu_refine = True
 
         self._serial = 0
         self._epoch = 0
@@ -124,10 +214,21 @@ class Render3DManager(QObject):
         self._refine_delay = 0
         self._seconds_per_ray = None
         self._busy = False
+        # (serial, interactive) of the GPU frame waiting to be rendered
+        self._gpu_due = None
+        # Serial of the latest GPU frame that was displayed
+        self._gpu_shown = -1
+        self._gpu_seconds_per_pixel = None
 
         self._refine_timer = QTimer(self)
         self._refine_timer.setSingleShot(True)
         self._refine_timer.timeout.connect(self._refine_next)
+
+        # GPU frames are rendered from the event loop, so that the requests
+        # made while handling a batch of input events result in one frame
+        self._gpu_timer = QTimer(self)
+        self._gpu_timer.setSingleShot(True)
+        self._gpu_timer.timeout.connect(self._gpu_frame)
 
         self._thread = QThread()
         self._worker = _RenderWorker(renderer)
@@ -141,7 +242,7 @@ class Render3DManager(QObject):
     @property
     def is_busy(self):
         return (self._in_flight is not None or self._pending is not None or
-                bool(self._refine))
+                bool(self._refine) or self._gpu_due is not None)
 
     @property
     def seconds_per_ray(self):
@@ -163,6 +264,20 @@ class Render3DManager(QObject):
         scale = min(max(scale, MIN_DRAFT_SCALE), final)
         return max(SCALE_STEP, math.floor(scale / SCALE_STEP) * SCALE_STEP)
 
+    def gpu_scale(self):
+        """Scale of GPU previews rendered in about :attr:`target_seconds`"""
+        final = self.final_scale
+        if self._gpu_seconds_per_pixel is None:
+            scale = 0.5
+        else:
+            seconds = self._gpu_seconds_per_pixel * max(1.0, self.base_pixels)
+            scale = math.sqrt(max(self.target_seconds, 1e-3) /
+                              max(seconds, 1e-12))
+        scale = min(max(scale, MIN_GPU_SCALE), final)
+        if scale >= final:
+            return final
+        return max(SCALE_STEP, math.floor(scale / SCALE_STEP) * SCALE_STEP)
+
     def request(self, interactive=False):
         """Render the latest state of the view
 
@@ -175,6 +290,36 @@ class Render3DManager(QObject):
         """
         self._serial += 1
         self._refine_timer.stop()
+        if self._use_gpu(interactive):
+            # The ray tracer only renders the final image, if at all
+            self._pending = None
+            self._refine = []
+            self._refine_delay = REFINE_DELAY_MS if interactive else 0
+            self._gpu_due = (self._serial, interactive)
+            self._gpu_timer.start(0)
+        else:
+            self._gpu_due = None
+            self._gpu_timer.stop()
+            self._request_cpu(interactive)
+        self._update_busy()
+
+    def _use_gpu(self, interactive):
+        if self.gpu_render is None or self.gpu_ready is None:
+            return False
+        if self.gpu_refine:
+            # Use the ray tracer alone while it is known to be about as fast.
+            # Until it has rendered an image, its speed is unknown and the
+            # voxel grid is not built yet.
+            estimate = self.estimate(self.final_scale)
+            limit = self.target_seconds if interactive else GPU_SKIP_SECONDS
+            if estimate is None or estimate <= limit:
+                return False
+        try:
+            return bool(self.gpu_ready())
+        except Exception:
+            return False
+
+    def _request_cpu(self, interactive):
         final = self.final_scale
         draft = self.draft_scale()
         if interactive:
@@ -195,7 +340,70 @@ class Render3DManager(QObject):
             else:
                 self._refine = self._refine_levels(draft)
                 self._submit(draft, False)
+
+    def _gpu_frame(self):
+        due, self._gpu_due = self._gpu_due, None
+        if due is None:
+            return
+        serial, interactive = due
+        final = self.final_scale
+        if self.gpu_refine or interactive:
+            scale = self.gpu_scale()
+        else:
+            scale = final
+        is_final = not self.gpu_refine and scale >= final
+        try:
+            request = self._make_request(scale, is_final)
+        except Exception as exc:
+            self.renderFailed.emit(str(exc))
+            request = None
+        if request is None:
+            self._update_busy()
+            return
+        request.request_id = serial
+        request.epoch = self._epoch
+        request.scale = scale
+        request.final = is_final
+        start = time.perf_counter()
+        try:
+            result = self.gpu_render(request)
+        except Exception as exc:
+            self.gpuFailed.emit('{}: {}'.format(type(exc).__name__, exc))
+            result = None
+        if result is None:
+            # Fall back to the ray tracer
+            if serial == self._serial:
+                self._request_cpu(interactive)
+            self._update_busy()
+            return
+        elapsed = time.perf_counter() - start
+        pixels = max(1, request.width * request.height)
+        spp = elapsed / pixels
+        if self._gpu_seconds_per_pixel is None:
+            self._gpu_seconds_per_pixel = spp
+        else:
+            self._gpu_seconds_per_pixel = (0.7 * self._gpu_seconds_per_pixel +
+                                           0.3 * spp)
+        if serial >= self._displayed:
+            self._displayed = serial
+            self._gpu_shown = serial
+            self.resultReady.emit(result)
+        if serial == self._serial:
+            if self.gpu_refine:
+                self._refine = [final]
+                if self._in_flight is None and self._pending is None:
+                    self._start_refine()
+            elif interactive and scale < final:
+                # Render the full resolution once the view stops changing
+                self._gpu_due = (serial, False)
+                self._gpu_timer.start(REFINE_DELAY_MS)
         self._update_busy()
+
+    def _start_refine(self):
+        if self._refine_delay > 0:
+            self._refine_timer.start(self._refine_delay)
+        else:
+            self._refine_next()
 
     def invalidate(self):
         """Discard all requests and results that have not been displayed"""
@@ -203,6 +411,8 @@ class Render3DManager(QObject):
         self._pending = None
         self._refine = []
         self._refine_timer.stop()
+        self._gpu_due = None
+        self._gpu_timer.stop()
         self._displayed = -1
         self._update_busy()
 
@@ -284,12 +494,10 @@ class Render3DManager(QObject):
         if self._pending is not None:
             entry, self._pending = self._pending, None
             self._dispatch(entry)
-        elif finished_serial == self._serial and self._refine:
-            if self._refine_delay > 0:
-                self._refine_timer.start(self._refine_delay)
-            else:
-                self._refine_next()
-        else:
+        elif self._refine and self._serial in (finished_serial,
+                                               self._gpu_shown):
+            self._start_refine()
+        elif self._gpu_due is None:
             self._refine = []
         self._update_busy()
 
@@ -367,13 +575,21 @@ class Viewport3D(QWidget):
         Main window of the plotter
     parent : QWidget, optional
         Parent widget
+    renderer : openmc_plotter.render3d.Renderer3D, optional
+        Ray tracer, by default one for :mod:`openmc.lib`
+    gpu_allowed : bool
+        Whether the GPU may be used for previews and post-processing
     """
     # Emitted when the 3D view state was changed from the view itself
     stateChanged = Signal()
     busyChanged = Signal(bool)
     resultChanged = Signal(object)
+    # Emitted when the information of gpuStatus() changes
+    gpuStatusChanged = Signal()
+    _startVoxels = Signal(object)
 
-    def __init__(self, model, main_window, parent=None, renderer=None):
+    def __init__(self, model, main_window, parent=None, renderer=None,
+                 gpu_allowed=True):
         super().__init__(parent)
         self.model = model
         self.main_window = main_window
@@ -392,7 +608,10 @@ class Viewport3D(QWidget):
         self.manager = Render3DManager(renderer, self._make_request, self)
         self.manager.resultReady.connect(self._on_result)
         self.manager.renderFailed.connect(self._on_failed)
+        self.manager.gpuFailed.connect(self._on_gpu_failed)
         self.manager.busyChanged.connect(self._on_busy)
+        self.manager.gpu_render = self._gpu_render
+        self.manager.gpu_ready = self._gpu_ready
 
         self.result = None
         self._image = None
@@ -405,6 +624,29 @@ class Viewport3D(QWidget):
         self._overlay_cache = None
         self._particles_version = 0
         self._drag = None
+
+        # GPU preview and post-processing. The OpenGL context is created when
+        # the GPU is first needed.
+        self.gpu_allowed = bool(gpu_allowed)
+        self.gpu = GpuRenderer()
+        # GPU mode for which the context was last created or failed
+        self._gpu_tried = None
+        # Why the GPU is not used, None if it can be used
+        self._gpu_error = None
+        # Module providing the geometry to the voxel builder, openmc.lib if
+        # None
+        self.voxel_lib = None
+        self._grid = None
+        # (grid, (color_by, styles_version), DomainTables)
+        self._tables = None
+        self._voxel_job = None
+        self._voxel_serial = 0
+        self._voxel_progress = None
+        # (key, message) of the last voxel grid that could not be built
+        self._voxel_failure = None
+        self._voxel_thread = None
+        self._voxel_worker = None
+        self._reloading = False
 
     # Properties
 
@@ -467,9 +709,13 @@ class Viewport3D(QWidget):
         """Called before :mod:`openmc.lib` is re-initialized"""
         self.manager.invalidate()
         self.renderer.invalidate()
+        # The voxel builder stops before the reload acquires the lock
+        self._reloading = True
+        self._drop_voxels()
 
     def modelReloaded(self):
         """Called after :mod:`openmc.lib` was re-initialized"""
+        self._reloading = False
         cam = self.state.camera
         try:
             ll, ur = self._scene_box()
@@ -484,9 +730,60 @@ class Viewport3D(QWidget):
         self.domainStylesChanged()
 
     def shutdown(self):
-        """Stop the render thread before :mod:`openmc.lib` is finalized"""
+        """Stop the render threads before :mod:`openmc.lib` is finalized"""
         self._active = False
+        self._cancel_voxels()
+        if self._voxel_thread is not None:
+            self._voxel_thread.quit()
+            self._voxel_thread.wait()
+            self._voxel_thread = None
+            self._voxel_worker = None
         self.manager.shutdown()
+        self._release_gpu()
+
+    def gpuSettingsChanged(self):
+        """The GPU settings of the 3D view changed"""
+        self._gpu_tried = None
+        self._gpu_error = None
+        self._voxel_failure = None
+        if self.gpuMode() == 'off':
+            self._cancel_voxels()
+            self._grid = None
+            self._release_gpu()
+        self.gpuStatusChanged.emit()
+        self.requestRender()
+
+    def gpuMode(self):
+        """Effective GPU mode: 'auto', 'on' or 'off'"""
+        if not self.gpu_allowed or not self.available:
+            return 'off'
+        return self.state.gpu
+
+    def gpuStatus(self):
+        """Description of the state of the GPU preview"""
+        if not self.gpu_allowed:
+            return 'Disabled with --no-gpu'
+        mode = self.gpuMode()
+        if mode == 'off':
+            return 'Off'
+        if self._gpu_error:
+            return 'Not used: {}'.format(self._gpu_error)
+        gpu = self.gpu
+        if not gpu.initialized:
+            return 'Starts when it is needed'
+        if gpu.software and mode != 'on':
+            return ('Only software OpenGL is available ({}), select "On" to '
+                    'use it'.format(gpu.renderer))
+        parts = [gpu.description]
+        if self._voxel_job is not None:
+            parts.append('building voxels {:.0f}%'.format(
+                100.0 * (self._voxel_progress or 0.0)))
+        elif self._voxel_failure is not None:
+            parts.append('voxels failed: {}'.format(self._voxel_failure[1]))
+        elif self._grid is not None:
+            parts.append('{}\u00d7{}\u00d7{} voxels, {}'.format(
+                *self._grid.shape, format_bytes(self._grid.nbytes)))
+        return ', '.join(parts)
 
     def waitForRender(self, timeout_ms=None):
         """Wait until the final image of the current view has been rendered"""
@@ -582,6 +879,8 @@ class Viewport3D(QWidget):
             self.manager.base_rays = max(w, h) ** 2
         else:
             self.manager.base_rays = w * h
+        self.manager.base_pixels = w * h
+        self.manager.gpu_refine = bool(state.gpu_refine)
         self.manager.request(interactive)
         self.update()
 
@@ -628,7 +927,10 @@ class Viewport3D(QWidget):
             depth_shading=state.depth_shading,
             depth_strength=state.depth_strength,
             highlight_lost_rays=state.highlight_lost_rays,
-            final=final, scale=scale)
+            final=final, scale=scale,
+            # The effects are applied in the GUI thread on the GPU if it is
+            # available, see _on_result()
+            postprocess=self._gpu_context() is None)
 
     def _scene_box(self):
         view = self.model.currentView
@@ -642,6 +944,8 @@ class Viewport3D(QWidget):
 
     @Slot(object)
     def _on_result(self, result):
+        if not result.postprocessed:
+            self._finish_postprocess(result)
         image = np.ascontiguousarray(result.image, dtype=np.uint8)
         h, w = image.shape[:2]
         self._image = QImage(image.tobytes(), w, h, 3 * w,
@@ -661,6 +965,217 @@ class Viewport3D(QWidget):
     @Slot(bool)
     def _on_busy(self, busy):
         self.busyChanged.emit(busy)
+        self.update()
+
+    # GPU
+
+    def _gpu_context(self):
+        """The initialized GPU renderer, None if the GPU is not used"""
+        mode = self.gpuMode()
+        if mode == 'off':
+            return None
+        gpu = self.gpu
+        if not gpu.initialized:
+            # Each mode is tried once until the GPU settings change
+            if self._gpu_tried == mode:
+                return None
+            self._gpu_tried = mode
+            self._gpu_error = None
+            try:
+                gpu.initialize(allow_software=(mode == 'on'))
+            except Exception as exc:
+                self._gpu_error = str(exc) or type(exc).__name__
+                self.gpuStatusChanged.emit()
+                return None
+            self.gpuStatusChanged.emit()
+        if gpu.software and mode != 'on':
+            return None
+        return gpu
+
+    def _release_gpu(self):
+        self._tables = None
+        try:
+            self.gpu.release()
+        except Exception:
+            pass
+
+    def _voxel_key(self, gpu):
+        resolution = int(self.state.voxel_resolution)
+        if gpu.max_3d_texture_size > 0:
+            resolution = min(resolution, gpu.max_3d_texture_size)
+        return (lib_generation(), resolution)
+
+    def _gpu_ready(self):
+        """Whether GPU previews can be rendered now
+
+        Starts building the voxel grid if it is missing.
+        """
+        if not self._active or self._reloading:
+            return False
+        gpu = self._gpu_context()
+        if gpu is None:
+            return False
+        key = self._voxel_key(gpu)
+        if self._grid is not None and self._grid.key == key:
+            return True
+        self._ensure_voxels(key)
+        return False
+
+    def _ensure_voxels(self, key):
+        job = self._voxel_job
+        if job is not None and job.key == key:
+            return
+        if self._voxel_failure is not None and self._voxel_failure[0] == key:
+            return
+        self._cancel_voxels()
+        if self._voxel_thread is None:
+            self._voxel_thread = QThread()
+            self._voxel_worker = _VoxelWorker(OPENMC_LIB_LOCK)
+            self._voxel_worker.moveToThread(self._voxel_thread)
+            self._voxel_thread.finished.connect(
+                self._voxel_worker.deleteLater)
+            self._startVoxels.connect(self._voxel_worker.build)
+            self._voxel_worker.progress.connect(self._on_voxel_progress)
+            self._voxel_worker.finished.connect(self._on_voxels)
+            self._voxel_worker.failed.connect(self._on_voxel_failed)
+            self._voxel_thread.start()
+        self._voxel_serial += 1
+        state = self.state
+        job = _VoxelJob(
+            build_id=self._voxel_serial, key=key, resolution=key[1],
+            fallback=(state.scene_lower_left, state.scene_upper_right),
+            cancel=threading.Event(), lib=self.voxel_lib)
+        self._voxel_job = job
+        self._voxel_progress = 0.0
+        self._startVoxels.emit(job)
+        self.gpuStatusChanged.emit()
+        self.update()
+
+    def _cancel_voxels(self):
+        job, self._voxel_job = self._voxel_job, None
+        self._voxel_progress = None
+        if job is not None:
+            job.cancel.set()
+
+    def _drop_voxels(self):
+        """Discard the voxel grid, e.g. because the model changes"""
+        self._cancel_voxels()
+        self._grid = None
+        self._tables = None
+        self._voxel_failure = None
+        try:
+            self.gpu.drop_scene()
+        except Exception:
+            pass
+        self.gpuStatusChanged.emit()
+
+    def waitForVoxels(self, timeout_ms=None):
+        """Process events until the voxel grid has been built
+
+        Returns
+        -------
+        bool
+            Whether no voxel grid is being built
+        """
+        if self._voxel_job is None:
+            return True
+        loop = QEventLoop()
+        self.gpuStatusChanged.connect(loop.quit)
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(loop.quit)
+        deadline = (None if timeout_ms is None else
+                    time.perf_counter() + timeout_ms / 1000.0)
+        while self._voxel_job is not None:
+            if deadline is not None:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0.0:
+                    break
+                timer.start(int(remaining * 1000.0) + 1)
+            loop.exec()
+        timer.stop()
+        self.gpuStatusChanged.disconnect(loop.quit)
+        return self._voxel_job is None
+
+    @Slot(int, int, int)
+    def _on_voxel_progress(self, build_id, done, total):
+        job = self._voxel_job
+        if job is None or job.build_id != build_id:
+            return
+        self._voxel_progress = done / max(1, total)
+        self.gpuStatusChanged.emit()
+        self.update()
+
+    @Slot(int, object)
+    def _on_voxels(self, build_id, grid):
+        job = self._voxel_job
+        if job is None or job.build_id != build_id:
+            return
+        self._voxel_job = None
+        self._voxel_progress = None
+        self._grid = grid
+        self._tables = None
+        self.gpuStatusChanged.emit()
+        if self._active:
+            self.requestRender()
+
+    @Slot(int, str)
+    def _on_voxel_failed(self, build_id, message):
+        job = self._voxel_job
+        if job is None or job.build_id != build_id:
+            return
+        self._voxel_job = None
+        self._voxel_progress = None
+        self._voxel_failure = (job.key, message)
+        self.main_window.statusBar().showMessage(
+            'GPU preview: the voxel grid could not be built: {}'.format(
+                message), 10000)
+        self.gpuStatusChanged.emit()
+        self.update()
+
+    def _gpu_render(self, request):
+        """Render a preview with the GPU, called by the manager
+
+        Returns None if the GPU cannot be used at the moment.
+        """
+        gpu = self._gpu_context()
+        grid = self._grid
+        if gpu is None or grid is None:
+            return None
+        tables_key = (request.color_by, request.styles_version)
+        if self._tables is None or self._tables[0] is not grid or \
+                self._tables[1] != tables_key:
+            self._tables = (grid, tables_key, domain_tables(
+                grid.pairs, request.color_by, request.styles))
+        return gpu.render(request, grid, self._tables[2],
+                          capability=self.capability)
+
+    def _finish_postprocess(self, result):
+        """Apply the effects to a raw image of the ray tracer"""
+        gpu = self._gpu_context()
+        if gpu is not None:
+            start = time.perf_counter()
+            try:
+                gpu.postprocess(result)
+            except Exception as exc:
+                self._on_gpu_failed('{}: {}'.format(type(exc).__name__, exc))
+            else:
+                result.seconds += time.perf_counter() - start
+                return
+        finish_postprocess(result)
+
+    @Slot(str)
+    def _on_gpu_failed(self, message):
+        """Stop using the GPU until its settings are changed"""
+        self._gpu_error = message
+        self._gpu_tried = self.gpuMode()
+        self._cancel_voxels()
+        self._grid = None
+        self._release_gpu()
+        self.main_window.statusBar().showMessage(
+            'The GPU is no longer used by the 3D view: {}'.format(message),
+            10000)
+        self.gpuStatusChanged.emit()
         self.update()
 
     # Events
@@ -1341,6 +1856,8 @@ class Viewport3D(QWidget):
             if not result.final:
                 text += ' | preview {:.0f}%'.format(
                     100.0 * result.scale / final)
+            if getattr(result, 'source', 'cpu') == 'gpu':
+                text += ' | GPU'
             lines.append((text, QColor(240, 240, 240)))
             if result.n_lost_rays:
                 lines.append(('{} lost rays (highlighted in magenta) - check '
@@ -1348,6 +1865,13 @@ class Viewport3D(QWidget):
                                   result.n_lost_rays), QColor(255, 120, 255)))
         if self.manager.is_busy:
             lines.append(('Rendering...', QColor(240, 240, 240)))
+        if self._voxel_job is not None:
+            lines.append(('Preparing the GPU preview: {:.0f}%'.format(
+                100.0 * (self._voxel_progress or 0.0)),
+                QColor(240, 240, 240)))
+        if self.gpuMode() == 'on' and self._gpu_error:
+            lines.append(('GPU not used: {}'.format(self._gpu_error),
+                          QColor(255, 220, 120)))
         if self.capability == CAPABILITY_BASIC:
             lines.append((_BASIC_MESSAGE, QColor(255, 220, 120)))
         if self._error:

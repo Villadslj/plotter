@@ -30,6 +30,9 @@ def main():
                     help='View files used to generate plots in batch mode')
     ap.add_argument('-c', '--clear-config', action='store_true', default=False,
                     help='Clear the Qt application configuration settings')
+    ap.add_argument('--no-gpu', action='store_true', default=False,
+                    help='Do not use the graphics card (OpenGL) for previews '
+                    'and post-processing in the 3D view')
 
     args = ap.parse_args()
 
@@ -77,7 +80,8 @@ def run_app(user_args):
     font_metric = QtGui.QFontMetrics(app.font())
     screen_size = app.primaryScreen().size()
     mainWindow = MainWindow(font_metric, screen_size, user_args.model_path,
-                            user_args.threads, user_args.resolution)
+                            user_args.threads, user_args.resolution,
+                            no_gpu=getattr(user_args, 'no_gpu', False))
     # connect splashscreen to main window, close when main window opens
     mainWindow.loadGui(use_settings_pkl=user_args.ignore_settings)
 

@@ -165,7 +165,8 @@ all settings of the 3D view:
   - Performance : The resolution is adjusted dynamically. While the view is
     rotated, panned or zoomed, previews are rendered at a resolution that
     meets the "Preview time". Once the view stops changing, the image is
-    refined to the selected "Quality".
+    refined to the selected "Quality". "GPU preview" and "Voxels" control the
+    use of the graphics card, see [GPU Acceleration](#gpu-acceleration).
   - Overlays : Particle tracks and the orientation of the axes.
 
 | Action                          | Control                                                 |
@@ -187,6 +188,51 @@ While the 3D view is shown, File&rightarrow;Save Image As... and
 File&rightarrow;Copy Image save and copy the 3D image. The settings of the 3D
 view are stored in view files (`.pltvw`). Batch mode always generates images of
 the 2D view.
+
+#### GPU Acceleration
+
+OpenMC's ray tracer runs on the CPU. For complex models or large windows, it
+may only manage a few coarse frames per second while the view moves. The 3D
+view can use the graphics card (OpenGL 3.3) in two ways:
+
+  - GPU preview : Once the ray tracer is too slow to follow the mouse, the
+    model is sampled once on a grid of voxels in the background (the status
+    line shows the progress) and previews are rendered from the voxels on the
+    graphics card. They follow the mouse smoothly at a much higher resolution
+    and support the same colors, opacities, cut planes, lighting, edges and
+    depth shading. With "Exact image when idle" (the default), the ray tracer
+    replaces the preview with the exact image once the view stops changing.
+    Without it, the voxel preview is shown at full resolution and the ray
+    tracer is not used.
+  - Post-processing : Edges, depth shading and lost ray highlighting are
+    applied to the images of the ray tracer on the graphics card instead of
+    with NumPy, which is noticeably faster for large images.
+
+The voxel preview is an approximation: features smaller than a voxel may be
+missing or merged, surfaces are smoothed between voxels, and lost rays are not
+shown. Picking in the preview uses the voxels; the exact image is always used
+once it is shown. "Voxels" sets the number of voxels along the longest side of
+the model and shows the memory the grid needs; finer grids show smaller
+features but take longer to build. The grid is rebuilt when the model is
+reloaded.
+
+"GPU preview" selects when the graphics card is used:
+
+  - Auto (default) : Only with hardware-accelerated OpenGL. Software OpenGL
+    (e.g. llvmpipe in virtual machines or over remote desktops) is usually
+    slower than the ray tracer and is not used.
+  - On : Also with software OpenGL.
+  - Off : Never; everything is computed on the CPU as before.
+
+The "GPU" line below shows the OpenGL implementation in use, the voxel grid
+and why the GPU is not used, if it is not. If the graphics card fails while
+rendering, the 3D view falls back to the CPU until the setting is changed. To
+never use the graphics card, e.g. with a problematic driver, start the
+plotter with `--no-gpu`:
+
+```console
+$ openmc-plotter --no-gpu
+```
 
 ### Lost Particle Tracks
 
@@ -373,7 +419,9 @@ be adjusted.
   - plotmodel.py: contains the underlying data structure of the plot model and application state.
   - plotgui.py: contains the bulk of the graphical elements of the application.
   - render3d.py: camera, 3D view settings and the renderer built on OpenMC's ray tracer (`openmc.lib.SolidRayTracePlot`).
-  - view3d.py: the interactive 3D viewport, which renders in a background thread.
+  - view3d.py: the interactive 3D viewport, which renders in a background thread and schedules GPU previews.
+  - voxels.py: voxel approximation of the model sampled with OpenMC's slice plots, used by the GPU preview.
+  - gpu3d.py: OpenGL ray marching of the voxel grid and GPU post-processing (edges, depth shading) of the ray tracer's images.
   - particles.py: reading of particle restart and track files, and replay of lost particles.
   - panels3d.py: the "3D View" and "Particles" tabs of the dock.
   - overlays.py: contains screen overlays seen in the GUI. Just keyboard shortcuts for now.

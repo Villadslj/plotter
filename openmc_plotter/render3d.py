@@ -615,6 +615,14 @@ class View3DState:
         # Rendering performance
         self.quality = 'standard'
         self.interactive_ms = 60.0
+        # GPU preview: 'auto' uses hardware-accelerated OpenGL if available,
+        # 'on' also uses software OpenGL and 'off' disables it
+        self.gpu = 'auto'
+        # Replace GPU previews by the exact image of the ray tracer once the
+        # view stops changing
+        self.gpu_refine = True
+        # Number of voxels along the longest side of the model
+        self.voxel_resolution = 256
 
         # Overlays
         self.show_tracks = True
@@ -639,6 +647,14 @@ class View3DState:
         self.isolated = {kind: (None if isolated.get(kind) is None
                                 else set(isolated[kind]))
                          for kind in ('cell', 'material')}
+        if self.gpu not in ('auto', 'on', 'off'):
+            self.gpu = 'auto'
+        self.gpu_refine = bool(self.gpu_refine)
+        try:
+            resolution = int(self.voxel_resolution)
+        except (TypeError, ValueError):
+            resolution = 256
+        self.voxel_resolution = min(1024, max(16, resolution))
 
     def to_dict(self):
         """Settings as builtin types
@@ -816,6 +832,19 @@ class RenderRequest:
     scale: float = 1.0
     request_id: int = 0
     epoch: int = 0
+    # Whether the renderer applies the effects of postprocess(). Otherwise
+    # the raw image and buffers are returned for post-processing on the GPU.
+    postprocess: bool = True
+
+    def effects(self):
+        """Keyword arguments of :func:`postprocess` for this request"""
+        return dict(background=to_rgb(self.background), edges=self.edges,
+                    edge_sensitivity=self.edge_sensitivity,
+                    edge_thickness=self.edge_thickness,
+                    edge_color=self.edge_color,
+                    depth_shading=self.depth_shading,
+                    depth_strength=self.depth_strength,
+                    highlight_lost_rays=self.highlight_lost_rays)
 
 
 @dataclass
@@ -849,6 +878,15 @@ class RenderResult:
     seconds: float = 0.0
     rays: int = 0
     n_lost_rays: int = 0
+    # 'cpu' for images of the ray tracer, 'gpu' for voxel previews
+    source: str = 'cpu'
+    # Whether the effects of postprocess() have been applied to the image.
+    # Raw results keep the request, normals and depth statistics needed to
+    # apply them, see finish_postprocess().
+    postprocessed: bool = True
+    normals: Optional[np.ndarray] = None
+    depth_stats: Optional['DepthStats'] = None
+    request: Optional[RenderRequest] = None
 
     def pick(self, x, y):
         """Domain and position below a display position of the image
@@ -1028,15 +1066,15 @@ class Renderer3D:
 
         n_lost = int(np.count_nonzero(ids == LOST_RAY_ID)) if ids is not None \
             else 0
-        image = postprocess(image, depth, ids, normals, camera, width,
-                            background=to_rgb(request.background),
-                            edges=request.edges,
-                            edge_sensitivity=request.edge_sensitivity,
-                            edge_thickness=request.edge_thickness,
-                            edge_color=request.edge_color,
-                            depth_shading=request.depth_shading,
-                            depth_strength=request.depth_strength,
-                            highlight_lost_rays=request.highlight_lost_rays)
+        raw = not request.postprocess and depth is not None and \
+            ids is not None
+        stats = None
+        if raw:
+            stats = depth_stats(depth)
+        else:
+            image = postprocess(image, depth, ids, normals, camera, width,
+                                **request.effects())
+            normals = None
         seconds = time.perf_counter() - start
 
         return RenderResult(image=image, depth=depth, ids=ids, camera=camera,
@@ -1046,7 +1084,9 @@ class Renderer3D:
                             scale=request.scale, request_id=request.request_id,
                             epoch=request.epoch, seconds=seconds,
                             rays=width * height,
-                            n_lost_rays=n_lost)
+                            n_lost_rays=n_lost, postprocessed=not raw,
+                            normals=normals, depth_stats=stats,
+                            request=request if raw else None)
 
 
 # Post-processing
@@ -1211,6 +1251,66 @@ def postprocess(image, depth, ids, normals, camera, width, *,
         mask = dilate(mask, int(edge_thickness) - 1)
         image = apply_edges(image, mask, edge_color)
     return image
+
+
+@dataclass
+class DepthStats:
+    """Statistics of a depth buffer needed to post-process an image
+
+    Attributes
+    ----------
+    far : float
+        Depth assigned to misses when detecting edges, see
+        :func:`detect_edges`
+    lo, hi : float or None
+        Depths mapped to no and full fog by :func:`depth_shade`. None if
+        depth shading has no effect.
+    """
+    far: float
+    lo: Optional[float] = None
+    hi: Optional[float] = None
+
+
+def depth_stats(depth, max_samples=None):
+    """Compute the :class:`DepthStats` of a depth buffer
+
+    Parameters
+    ----------
+    depth : numpy.ndarray
+        Distance along the camera rays, infinite for misses
+    max_samples : int, optional
+        Estimate the percentiles from at most this many evenly spaced finite
+        depths
+    """
+    values = np.asarray(depth)[np.isfinite(depth)]
+    far = float(values.max()) * 2.0 + 1.0 if values.size else 1.0
+    lo = hi = None
+    if values.size >= 2:
+        if max_samples and values.size > max_samples:
+            values = values[::int(math.ceil(values.size / max_samples))]
+        lo, hi = (float(x) for x in np.percentile(values, [2.0, 98.0]))
+        if not hi > lo:
+            lo = hi = None
+    return DepthStats(far=far, lo=lo, hi=hi)
+
+
+def finish_postprocess(result):
+    """Apply the post-processing of a raw :class:`RenderResult` with NumPy
+
+    Results rendered for requests with ``postprocess=False`` are returned
+    without effects so that they can be post-processed on the GPU. This is
+    the fallback if that is not possible. The result is modified in place
+    and returned.
+    """
+    if not result.postprocessed:
+        request = result.request
+        result.image = postprocess(result.image, result.depth, result.ids,
+                                   result.normals, result.camera,
+                                   result.width, **request.effects())
+        result.postprocessed = True
+    result.normals = None
+    result.request = None
+    return result
 
 
 # Overlays
