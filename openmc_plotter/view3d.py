@@ -1116,8 +1116,10 @@ class Viewport3D(QWidget):
         self._grid = grid
         self._tables = None
         self.gpuStatusChanged.emit()
-        if self._active:
-            self.requestRender()
+        # The ray tracer keeps rendering the current view, so the grid is
+        # used from the next change of the view instead of replacing the
+        # exact image with a preview
+        self.update()
 
     @Slot(int, str)
     def _on_voxel_failed(self, build_id, message):
